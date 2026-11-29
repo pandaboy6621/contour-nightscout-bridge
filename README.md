@@ -20,7 +20,7 @@ Go to http://localhost:8000 and click **Install**. Once it has flashed, it asks 
 
 A GitHub Actions workflow (`.github/workflows/firmware.yml`) runs on every push to `main` and on every `v*` tag. It builds the firmware and publishes the `web/` folder (the installer page, `manifest.json` and `firmware.factory.bin`) to GitHub Pages. Tagged releases also get the `.bin` attached.
 
-One-time setup after pushing to GitHub: go to **Settings → Pages → Source** and choose **GitHub Actions**. The installer then lives at `https://pandaboy6621.github.io/contour-nightscout-bridge/`. Open it in Chrome or Edge on a desktop, plug in the board and click **Install**. Once it has flashed, Improv asks for your Wi-Fi.
+One-time setup after pushing to GitHub: go to **Settings → Pages → Source** and choose **GitHub Actions**. The installer then lives at `https://liyafixes.dev/contour-nightscout-bridge/`. Open it in Chrome or Edge on a desktop, plug in the board and click **Install**. Once it has flashed, Improv asks for your Wi-Fi.
 
 **Putting it on your own website:** paste `web/embed-snippet.html` into the project page. GitHub Pages allows cross-site requests, so the button loads the firmware from Pages, and it always flashes the latest build. Your site has to be served over HTTPS for Web Serial to work.
 
