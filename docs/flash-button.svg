@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="380" height="72" viewBox="0 0 380 72" role="img" aria-label="Flash from your browser">
+  <title>Flash from your browser</title>
+  <defs>
+    <linearGradient id="fill" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22e3ff"/>
+      <stop offset="1" stop-color="#8be9ff"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".45"/>
+      <stop offset=".5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+  </defs>
+  <!-- soft cyan glow behind the pill -->
+  <rect x="10" y="12" width="360" height="48" rx="24" fill="#22e3ff" opacity=".45" filter="url(#glow)"/>
+  <!-- pill -->
+  <rect x="10" y="10" width="360" height="52" rx="26" fill="url(#fill)"/>
+  <rect x="10" y="10" width="360" height="52" rx="26" fill="url(#shine)"/>
+  <rect x="10.5" y="10.5" width="359" height="51" rx="25.5" fill="none" stroke="#041016" stroke-opacity=".18"/>
+  <!-- lightning bolt in a dark circle -->
+  <circle cx="44" cy="36" r="17" fill="#041016"/>
+  <path d="M46.5 24 37 38.2h6.4L41.6 48 51 33.8h-6.4z" fill="#22e3ff"/>
+  <!-- label -->
+  <text x="72" y="33" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="19" font-weight="700" fill="#041016">Flash from your browser</text>
+  <text x="72" y="51" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="12.5" font-weight="500" fill="#041016" fill-opacity=".72">One click · Chrome or Edge · sets up Wi-Fi too</text>
+  <!-- arrow -->
+  <path d="M338 29l7 7-7 7" fill="none" stroke="#041016" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

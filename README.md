@@ -1,79 +1,208 @@
-# Contour Next One → Nightscout bridge (ESP32-C3 SuperMini)
+<h1 align="center">🩸 Contour Bridge</h1>
 
-Sits on a shelf, listens for your Contour Next One over Bluetooth LE, and posts each fingerstick to Nightscout over Wi-Fi. Nothing is compiled in: you set up Wi-Fi with Improv or a setup hotspot, and do the rest in the built-in web page.
+<p align="center">
+  <b>Your Contour Next One fingersticks, in Nightscout, automatically.</b><br>
+  A tiny ESP32-C3 sits on a shelf, catches each reading over Bluetooth and uploads it over Wi-Fi.<br>
+  No phone app, no cables, no typing numbers in.
+</p>
 
-## Flashing
+<p align="center">
+  <a href="https://liyafixes.dev/contour-nightscout-bridge/"><img src="docs/flash-button.svg" alt="Flash from your browser" width="380"></a>
+</p>
 
-**From the command line:**
-```bash
-~/.platformio/penv/bin/pio run -t upload -t monitor
+<p align="center">
+  <img alt="ESP32-C3" src="https://img.shields.io/badge/ESP32--C3-SuperMini-00b4d8?style=flat-square">
+  <img alt="Bluetooth LE" src="https://img.shields.io/badge/Bluetooth_LE-Glucose_Profile-0082fc?style=flat-square">
+  <img alt="Nightscout" src="https://img.shields.io/badge/Nightscout-v1_API-7b5cff?style=flat-square">
+  <img alt="Firmware build" src="https://img.shields.io/github/actions/workflow/status/pandaboy6621/contour-nightscout-bridge/firmware.yml?branch=main&style=flat-square&label=build">
+</p>
+
+---
+
+## ✨ What it does
+
+- 🔵 **Catches every reading.** Take a fingerstick and the meter syncs on its own. The reading lands in Nightscout as a **BG Check** a few seconds later.
+- 📦 **Never loses one.** It remembers which reading it uploaded last. Anything taken while Wi-Fi or Nightscout was down goes up at the next sync.
+- ⚡ **Flashes from your browser.** One click installs it and sets up your Wi-Fi. No tools to install.
+- 📱 **Set up from your phone.** A built-in web page handles settings, meter pairing, status and logs.
+- 🕒 **Checks the meter's clock.** It compares the meter's clock with internet time on every sync and corrects reading times if the meter is off, including a missed daylight-saving change.
+- 🍽️ **Keeps meal markers.** Before meal, after meal, fasting and bedtime tags go into the Nightscout notes.
+- 🧪 **Skips control-solution tests.** They never reach Nightscout.
+
+## 🧭 How it works
+
+```mermaid
+flowchart LR
+    M["🩸 <b>Contour Next One</b><br/><small>glucose meter</small>"]
+    B["📟 <b>Contour Bridge</b><br/><small>ESP32-C3 · contour-bridge.local</small>"]
+    N["📈 <b>Nightscout</b><br/><small>BG Check treatment</small>"]
+    P["📱 <b>Your phone</b><br/><small>settings · pairing PIN</small>"]
+
+    M -- "Bluetooth LE<br/>Glucose Profile" --> B
+    B -- "Wi-Fi · HTTPS" --> N
+    P -. "web page" .-> B
 ```
+
+1. **You take a reading.** The meter wakes up and advertises over Bluetooth for a short time.
+2. **The bridge connects.** It uses the pairing made with the meter's PIN the first time, and reads the meter's clock.
+3. **It asks for new readings only.** It uses the standard Bluetooth *Record Access Control Point* to request everything after the last reading it uploaded.
+4. **It uploads them to Nightscout** in batches. To make room for the secure connection, it briefly switches Bluetooth off, then turns it back on.
+
+## ✅ Supported devices
+
+| Glucose meter | Status |
+|---|---|
+| **Ascensia Contour Next One** | ✅ Tested |
+| Other Contour meters with Bluetooth | 🟡 Untested. Should work if they use the standard Bluetooth Glucose Profile |
+| Other brands using the standard Bluetooth Glucose Profile (service `0x1808`) | 🟡 Untested. Might work: pairing and reading requests are standard |
+| Meters with their own Bluetooth protocol | ❌ Won't work |
+
+| Bridge board | Status |
+|---|---|
+| **ESP32-C3 SuperMini** | ✅ Tested |
+| Other ESP32-C3 boards (e.g. ESP32-C3-DevKitM-1) | 🟡 Untested. Same firmware; the status LED may be on a different pin (GPIO8 here) |
+| ESP32, ESP32-S3 and other chips | ❌ Not built for them yet |
+
+| Everything else | Status |
+|---|---|
+| Nightscout (cgm-remote-monitor), v1 API, with an access token | ✅ Tested (including behind Cloudflare) |
+| Web flasher in **Chrome** or **Edge** on desktop | ✅ Tested |
+| Web flasher in Firefox or Safari | ❌ No Web Serial support. Use Chrome or Edge, or Option 2 |
+
+> Got it working with another meter or board? Open an issue and it'll go in the table.
+
+## 🧰 What you need
+
+| Part | Notes |
+|---|---|
+| **ESP32-C3 SuperMini** | A few dollars online. Anything that says "ESP32-C3 Super Mini" with a USB-C port. |
+| **USB-C cable + any USB power adapter** | A **data** cable for flashing. After that, any phone charger will run it. |
+| **A case** *(optional)* | See below. |
+
+### 🖨️ Case
+
+The bridge lives in the **[ESP32-C3 SuperMini Case | Options](https://makerworld.com/en/models/1072508-esp32-c3-supermini-case-options)** by **[i-BoxIt](https://makerworld.com/en/@i.boxit)** on MakerWorld. Thanks to i-BoxIt for a great little design! 🙏
+
+Used here: the **button + LED top** with the **minimal bottom (no holes)**. Download it from MakerWorld, and see the model page for its licence.
+
+## 🚀 Get started
+
+### Option 1: Flash from your browser (recommended)
+
+<a href="https://liyafixes.dev/contour-nightscout-bridge/"><img src="docs/flash-button.svg" alt="Flash from your browser" width="300"></a>
+
+1. Plug the ESP32-C3 into your computer with a **data** USB-C cable. Some cables only charge.
+2. Open the **[web flasher](https://liyafixes.dev/contour-nightscout-bridge/)** in Chrome or Edge and click **Install**.
+3. Pick the board's serial port (it shows up as *USB JTAG/serial debug unit*) and let it flash. It takes about a minute.
+4. **Enter your Wi-Fi** when it asks. The flasher sends the network and password straight to the bridge over USB using [Improv](https://www.improv-wifi.com/). The bridge only saves them if it connects.
+5. Click **Visit device** to open the bridge's page, then go on to [Set up](#set-up).
+
+> **Updating later?** Use the same button. Untick **Erase device** to keep your Wi-Fi, Nightscout settings and meter pairing.
+
+### Option 2: Flash it yourself
+
+For tinkerers, or if you'd rather build from source. You'll need [PlatformIO](https://platformio.org/).
+
+```bash
+git clone https://github.com/pandaboy6621/contour-nightscout-bridge.git
+cd contour-nightscout-bridge
+pio run -t upload -t monitor
+```
+
 If the upload won't start, hold **BOOT**, tap **RESET**, release BOOT, and try again.
 
-**From a browser (ESP Web Tools + Improv):** every build copies `firmware.factory.bin` into `web/`. Serve that folder and open it in Chrome or Edge:
-```bash
-cd web && python3 -m http.server 8000
-```
-Go to http://localhost:8000 and click **Install**. Once it has flashed, it asks for your Wi-Fi (Improv) and gives you a link to the device page. You can also put the `web/` folder on any HTTPS host (GitHub Pages, for example).
+Then connect it to Wi-Fi in one of two ways:
 
-## Flash from a browser (GitHub Pages)
+- **📶 Setup hotspot:** with no Wi-Fi saved, the bridge opens an open hotspot called **`contour-bridge-setup`**. Join it from your phone and the setup page should pop up. If it doesn't, go to **http://192.168.4.1**. The hotspot also comes back if the bridge can't reach your Wi-Fi for 30 seconds.
+- **🔌 Improv over USB:** use the web flasher's button on an already-flashed board, or any other Improv client.
 
-A GitHub Actions workflow (`.github/workflows/firmware.yml`) runs on every push to `main` and on every `v*` tag. It builds the firmware and publishes the `web/` folder (the installer page, `manifest.json` and `firmware.factory.bin`) to GitHub Pages. Tagged releases also get the `.bin` attached.
+<a id="set-up"></a>
 
-One-time setup after pushing to GitHub: go to **Settings → Pages → Source** and choose **GitHub Actions**. The installer then lives at `https://liyafixes.dev/contour-nightscout-bridge/`. Open it in Chrome or Edge on a desktop, plug in the board and click **Install**. Once it has flashed, Improv asks for your Wi-Fi.
+## ⚙️ Set up
 
-**Putting it on your own website:** paste `web/embed-snippet.html` into the project page. GitHub Pages allows cross-site requests, so the button loads the firmware from Pages, and it always flashes the latest build. Your site has to be served over HTTPS for Web Serial to work.
+Open **http://contour-bridge.local**. On some Android phones `.local` names don't work, so use the IP address from your router instead.
 
-## Setup
+1. **Settings tab**
+   - **Nightscout URL** and **access token**. See [the token section](#token) for what the token needs. Tap **Test connection** to check them.
+   - **Meter clock timezone:** the zone the meter's clock is set to. The meter stores local time with no zone, so this is needed to get the times right.
+   - **Ignore readings older than:** on the first sync, how far back to upload. `48` hours is a good start; `0` uploads the meter's whole history.
+2. **Meter tab:** put the meter in Bluetooth pairing mode, tap **Scan for meters** and pick yours.
+3. **Enter the PIN** shown on the meter in the box that appears at the top of the page, **within about 30 seconds**. It says *Paired successfully* when it works.
+4. **Take a reading.** 🎉 It should show up in Nightscout within a few seconds.
 
-1. **Wi-Fi.** Pick one:
-   - **Improv:** ESP Web Tools (above), or any other Improv-serial client over USB.
-   - **Hotspot:** with no Wi-Fi saved, or if it can't connect for 30 s, the bridge opens an open hotspot called **`contour-bridge-setup`**. Join it and the setup page should pop up. If it doesn't, browse to http://192.168.4.1. The hotspot shuts itself off a minute after the home network is connected and nobody is using it.
-2. **Settings tab** (http://contour-bridge.local): Nightscout URL, access token, upload options, and the **meter's timezone**. The meter stores local time with no zone, so this setting is needed to get the times right. Use **Test connection** to check the token.
-3. **Meter tab:** put the meter in Bluetooth pairing mode, press **Scan for meters**, and pick yours. When the meter shows a PIN, a box appears at the top of the page. Enter the PIN within about 30 s. You can also type it into the serial monitor.
-4. Take a reading. The meter advertises for a short time afterwards, the bridge syncs, and the reading shows up in Nightscout a few seconds later.
+<a id="token"></a>
 
-If you leave the meter on **automatic**, the bridge pairs with the first device named `Contour…` (or advertising the glucose service) that it sees.
+## 🔑 Nightscout access token
 
-## Nightscout access token: what permissions it needs
+Use an access token instead of your `API_SECRET`. The secret gives full admin access to your site.
 
-Use an access token instead of your `API_SECRET`. `API_SECRET` gives full admin access.
+> [!IMPORTANT]
+> The built-in **`careportal`** role is **not enough**. Nightscout checks *read* permission on every request to a collection, uploads included, so a create-only token gets `401 Unauthorized`.
 
-Nightscout's v1 API checks **read** permission on every request to a collection, uploads included, before it checks **create**. So the built-in `careportal` role (create only) is **not enough**: uploads come back `401 Invalid/Missing`.
+1. In Nightscout **Admin Tools → Add new Role**, name it `bg-uploader` and give it:
+   ```
+   api:treatments:read, api:treatments:create
+   ```
+   Also add `api:entries:read, api:entries:create` if you turn on *Upload as mbg entry*.
+2. **Add new Subject**, name it `contourbridge`, with the role `bg-uploader`.
+3. Copy its token (it looks like `contourbridge-1a2b3c4d5e6f7a8b`) into the bridge's **Settings** tab.
 
-1. In Nightscout **Admin Tools**, **Add new Role**, for example `bg-uploader`, with permissions:
-   - `api:treatments:read`, `api:treatments:create`: needed for the default "BG Check" upload
-   - `api:entries:read`, `api:entries:create`: only if you turn on "Upload as mbg entry"
-2. **Add new Subject**, for example `contourbridge`, with role `bg-uploader`. Or edit an existing subject's roles; the token stays the same.
-3. Copy the token Nightscout shows (it looks like `contourbridge-1a2b3c4d5e6f7a8b`) into the bridge's settings.
+**Test connection** may still show `canRead: false` and `canWrite: false`. That's expected: those flags check for access to *everything*, not just treatments.
 
-The bridge sends tokens as `?token=…`. Anything else you enter is treated as `API_SECRET` and sent SHA-1 hashed in the `api-secret` header. **Test connection** may show `canRead`/`canWrite: false` even with the right role. Those flags check for read and write access to *everything*, so they're expected to be false for a narrow token.
+## 🛟 Troubleshooting
 
-## How it works
+| Symptom | Fix |
+|---|---|
+| Uploads fail with **HTTP 401** | The token's role is missing `api:treatments:read`. See [the token section](#token). |
+| The PIN box disappears before you can type | You have about 30 s from when the meter shows the PIN. Put the meter in pairing mode again and have the page open first. |
+| **Not paired** after the meter was paired with the Contour app | The meter only stays paired with one device. Pair it with the bridge again from the Meter tab. |
+| `contour-bridge.local` doesn't open | Use the IP address from your router, and set a DHCP reservation so it doesn't change. |
+| Readings show up an hour off | The meter's clock is wrong, often a missed daylight-saving change. Fix it in the meter's settings. The bridge corrects new uploads in the meantime. |
+| The web flasher can't find the board | Use Chrome or Edge and a data cable. Hold **BOOT** while plugging in to force download mode. |
 
-The Contour Next One uses the standard Bluetooth **Glucose Profile** (service `0x1808`). The bridge connects, encrypts the link (bonded after the first PIN pairing), subscribes to Glucose Measurement (`2A18`), Context (`2A34`, for meal markers) and RACP (`2A52`). It then asks for records with a sequence number above the last one uploaded, falling back to "all records" if the meter rejects the filter.
-
-The record position is saved in flash, so readings taken while Wi-Fi or Nightscout is down are uploaded at the next sync. Control-solution tests are skipped, and so is history older than the backfill window when you first pair. Nightscout de-duplicates treatments by time.
-
-## LED (GPIO8)
+<details>
+<summary><b>💡 Status LED</b></summary>
 
 | Pattern | Meaning |
 |---|---|
 | Fast blink | Waiting for the pairing PIN |
 | Slow blink (1 s) | Setup hotspot is on |
 | Solid | Wi-Fi not connected |
-| Short blip every 3 s | Running normally |
+| Short blip every 3 s | All good |
 
-## Serial commands (115200)
+</details>
 
-- `123456`: the pairing PIN, while the meter is pairing
-- `forget`: clear the meter pairing and record position
-- `reset`: erase all settings and restart
+<details>
+<summary><b>⌨️ Serial console (115200 baud)</b></summary>
 
-## Notes and limitations
+| Type | What it does |
+|---|---|
+| `123456` | Enter the pairing PIN while the meter is pairing |
+| `forget` | Clear the meter pairing and the record position |
+| `reset` | Erase all settings and restart |
 
-- **The meter allows only one paired device at a time.** Pairing it with the bridge may break the Contour Diabetes app's pairing, and the other way round. If the meter forgets the bridge, the bridge drops its stale bond so you can pair again.
-- **The web page has no login.** Anyone on your LAN, or on the setup hotspot while it's up, can change the settings. Saved passwords and tokens are never sent back to the page.
-- TLS uses `setInsecure()`: the connection is encrypted but Nightscout's certificate isn't checked.
-- Uploads are always in mg/dL. Nightscout shows them in your configured units.
-- This is a hobby tool, not a medical device.
+The serial port also speaks Improv, so Improv tools can set up Wi-Fi over the same cable.
+
+</details>
+
+<details>
+<summary><b>🛠️ For developers</b></summary>
+
+- **Build:** PlatformIO, pinned to the [pioarduino](https://github.com/pioarduino/platform-espressif32) ESP32 platform (Arduino core 3.3.11). Pinning it makes local and CI builds identical and produces `firmware.factory.bin` for the web flasher.
+- **CI:** `.github/workflows/firmware.yml` builds every push and publishes `web/` (installer page, manifest and firmware) to GitHub Pages. Tagged `v*` releases get the binary attached.
+- **Put the flash button on your own site:** paste [`web/embed-snippet.html`](web/embed-snippet.html) into the page. The site needs HTTPS for Web Serial.
+- **Bluetooth details:** Glucose service `0x1808`. The bridge subscribes to Measurement `2A18`, Context `2A34` and RACP `2A52`, and reads Current Time `2A2B` for the clock check. Bonding uses passkey entry, with the bridge as a keyboard-only device.
+- **Memory:** Arduino's mbedTLS reserves fixed 16 KB in and out buffers. That doesn't fit next to the Bluetooth stack on a C3, so uploads run with Bluetooth briefly shut down. Bonds live in flash and survive it.
+
+</details>
+
+## ⚠️ Notes and limitations
+
+- **One paired device at a time.** Pairing the meter with the bridge can break the Contour Diabetes app's pairing, and the other way round.
+- **The bridge's page has no login.** Anyone on your network, or on the setup hotspot while it's up, can change its settings. Saved passwords and tokens are never sent back to the page.
+- **Nightscout's certificate isn't checked.** The connection is encrypted, but the bridge doesn't verify who it's talking to.
+- **The meter's clock can't be set over Bluetooth.** On the Contour Next One the time setting is read-only, so the bridge corrects reading times instead.
+- Uploads are always in mg/dL. Nightscout shows them in whatever units you've set.
+
+> [!CAUTION]
+> This is a hobby project, **not a medical device**. Don't make treatment decisions based on whether a reading did or didn't reach Nightscout. Always check your meter.
