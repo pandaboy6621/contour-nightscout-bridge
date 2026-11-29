@@ -28,7 +28,7 @@
 #include "web_page.h"
 
 #define FW_NAME "Contour Bridge"
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.3.2"
 #define DEVICE_NAME "contour-bridge"         // hostname + mDNS name
 #define AP_SSID "contour-bridge-setup"       // open setup hotspot
 #define STATUS_LED_PIN 8                     // SuperMini onboard LED (active low)
@@ -49,6 +49,7 @@ struct Reading {
   uint8_t sampleLoc = 0;
   uint16_t status = 0;  // sensor status annunciation
   uint8_t meal = 0;     // from context: 1 before, 2 after, 3 fasting, 4 casual, 5 bedtime
+  int32_t corrSec = 0;  // seconds subtracted to correct the meter's clock error
 };
 
 struct Config {
@@ -75,7 +76,17 @@ static Preferences cfgStore; // settings
 static WebServer web(80);
 static DNSServer dns;
 
-static std::vector<Reading> gSession;
+// Per-sync bookkeeping. Readings go straight from the BLE callback into gQueue (no big temporary list,
+// which fragmented the heap badly enough to break the TLS handshake).
+struct SessionInfo {
+  int32_t last = -1, corr = 0, maxOldSeq = -1;
+  int backfill = 0, added = 0, skipped = 0, old = 0;
+  bool clockOk = false;
+  time_t now = 0;
+  uint16_t firstSeq = 0xFFFF, lastSeen = 0;
+};
+static SessionInfo gSess;
+static volatile bool gBleBusy = false;  // uploads wait while the meter is connected (BLE needs the memory)
 static std::deque<Reading> gQueue;
 
 static volatile bool gRacpDone = false;
@@ -98,6 +109,7 @@ static String gPinResult;
 static volatile int gMeterCount = -1;
 static volatile bool gCountDone = false;
 static volatile bool gDeleteReq = false;
+static volatile int32_t gMeterClockOffset = 0;  // meter clock minus real time, seconds (this connection)
 static bool gApActive = false;
 static uint32_t gStaBeganAt = 0, gConnectedSince = 0, gLastStaRetry = 0;
 static String gSecretHash;
@@ -235,6 +247,36 @@ static void saveConfig() {
   cfgStore.end();
 }
 
+static int32_t clockCorrectionFor(time_t ts, int32_t offset);
+
+// Decide what to do with one record. Called with gLock held.
+static void ingestReading(Reading r) {
+  if (r.seq < gSess.firstSeq) gSess.firstSeq = r.seq;
+  if (r.seq > gSess.lastSeen) gSess.lastSeen = r.seq;
+  if ((int32_t)r.seq <= gSess.last) return;
+  if (!gQueue.empty() && r.seq <= gQueue.back().seq)
+    for (auto& q : gQueue)
+      if (q.seq == r.seq) return;
+  if (isnan(r.mgdl) || r.sampleLoc == 4) {  // unreadable or control-solution test
+    gSess.skipped++;
+    r.mgdl = NAN;  // marker: only advances the record position
+    gQueue.push_back(r);
+    return;
+  }
+  int32_t c = clockCorrectionFor(r.ts, gSess.corr);
+  if (c) {
+    r.ts -= c;
+    r.corrSec = c;
+  }
+  if (gSess.clockOk && gSess.backfill > 0 && gSess.now - r.ts > (time_t)gSess.backfill * 3600) {
+    gSess.old++;
+    if ((int32_t)r.seq > gSess.maxOldSeq) gSess.maxOldSeq = r.seq;
+    return;
+  }
+  gQueue.push_back(r);
+  gSess.added++;
+}
+
 // ---------- Glucose Profile parsing (runs in NimBLE host task) ----------
 static void onMeasurement(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
   gLastRx = millis();
@@ -274,9 +316,8 @@ static void onMeasurement(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, boo
   }
   xSemaphoreTake(gLock, portMAX_DELAY);
   r.ts = mktime(&t) + offsetMin * 60;  // meter local time -> UTC using the configured TZ
-  gSession.push_back(r);
+  ingestReading(r);
   xSemaphoreGive(gLock);
-  logf("  record #%u  %.0f mg/dL  %s", r.seq, r.mgdl, isoUtc(r.ts).c_str());
 }
 
 static void onContext(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
@@ -290,8 +331,8 @@ static void onContext(NimBLERemoteCharacteristic*, uint8_t* d, size_t n, bool) {
   if (!(flags & 0x02) || n <= i) return;
   uint8_t meal = d[i];
   xSemaphoreTake(gLock, portMAX_DELAY);
-  for (auto& r : gSession)
-    if (r.seq == seq) r.meal = meal;
+  for (auto it = gQueue.rbegin(); it != gQueue.rend(); ++it)
+    if (it->seq == seq) { it->meal = meal; break; }
   xSemaphoreGive(gLock);
 }
 
@@ -431,6 +472,7 @@ static void runDiscovery(NimBLEScan* scan) {
 
 // ---------- Meter clock (Current Time Service 0x1805 / 0x2A2B) ----------
 static void syncMeterClock(NimBLEClient* client) {
+  gMeterClockOffset = 0;
   time_t now = time(nullptr);
   if (now < 1700000000) { logf("Clock not synced yet; leaving meter time alone"); return; }
   NimBLERemoteService* cts = client->getService(NimBLEUUID((uint16_t)0x1805));
@@ -452,11 +494,15 @@ static void syncMeterClock(NimBLEClient* client) {
       time_t meter = mktime(&t);
       xSemaphoreGive(gLock);
       long diff = (long)(meter - now);
+      gMeterClockOffset = diff;
       if (labs(diff) < 60) { logf("Meter clock OK (%+ld s)", diff); return; }
-      logf("Meter clock is off by %+ld min, correcting", diff / 60);
+      logf("Meter clock is off by %+ld min, trying to correct it", diff / 60);
     }
   }
-  if (!ct->canWrite() && !ct->canWriteNoResponse()) { logf("Meter doesn't allow setting its clock over Bluetooth"); return; }
+  if (!ct->canWrite() && !ct->canWriteNoResponse()) {
+    logf("Meter doesn't allow setting its clock over Bluetooth; reading times will be corrected instead. Set the clock on the meter to fix it for good.");
+    return;
+  }
   struct tm lt;
   localtime_r(&now, &lt);
   uint8_t b[10] = {(uint8_t)((lt.tm_year + 1900) & 0xFF), (uint8_t)((lt.tm_year + 1900) >> 8), (uint8_t)(lt.tm_mon + 1),
@@ -464,8 +510,27 @@ static void syncMeterClock(NimBLEClient* client) {
                    (uint8_t)(lt.tm_wday == 0 ? 7 : lt.tm_wday), 0,
                    0x01 | 0x02};  // adjust reason: manual update, external reference
   bool ok = ct->writeValue(b, sizeof b, ct->canWrite());
-  if (ok) logf("Set meter clock to %02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
-  else logf("Meter rejected the clock update");
+  if (ok) {
+    logf("Set meter clock to %02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+    gMeterClockOffset = 0;  // readings already stored keep the old offset, but new ones will be right
+  } else {
+    logf("Meter rejected the clock update; reading times will be corrected instead");
+  }
+}
+
+// The meter's clock error is usually a missed DST change plus a little drift. Readings taken in a
+// different DST period from now only carry the drift, not the whole-hour part.
+static int32_t clockCorrectionFor(time_t ts, int32_t offset) {
+  if (labs(offset) < 120) return 0;
+  int32_t hours = (int32_t)lroundf(offset / 3600.0f) * 3600;
+  if (hours == 0) return offset;
+  int32_t drift = offset - hours;
+  time_t now = time(nullptr);
+  struct tm a, b;
+  localtime_r(&ts, &a);
+  localtime_r(&now, &b);
+  if (a.tm_isdst == b.tm_isdst) return offset;
+  return labs(drift) >= 120 ? drift : 0;
 }
 
 // ---------- One sync session with the meter ----------
@@ -501,11 +566,18 @@ static void syncSession(NimBLEClient* client) {
     return;
   }
 
+  int32_t last = lastUploadedSeq();
+  time_t now = time(nullptr);
+  bool clockOk = now > 1700000000;
   xSemaphoreTake(gLock, portMAX_DELAY);
-  gSession.clear();
+  gSess = SessionInfo();
+  gSess.last = last;
+  gSess.corr = gMeterClockOffset;
+  gSess.backfill = cfg.backfill;
+  gSess.clockOk = clockOk;
+  gSess.now = now;
   xSemaphoreGive(gLock);
 
-  int32_t last = lastUploadedSeq();
   int32_t from = (last >= 0 && last < 0xFFFF) ? last + 1 : -1;
   if (from >= 0) logf("Requesting records >= #%d", from);
   else logf("Requesting all records");
@@ -518,28 +590,23 @@ static void syncSession(NimBLEClient* client) {
   else if (gRacpCode == 0x06) logf("No new records");
   else if (gRacpCode != 0x01) logf("RACP response code %u", gRacpCode);
 
-  time_t now = time(nullptr);
-  bool clockOk = now > 1700000000;
-  int added = 0, skipped = 0;
   xSemaphoreTake(gLock, portMAX_DELAY);
-  for (auto& r : gSession) {
-    bool dup = (int32_t)r.seq <= last;
-    for (auto& q : gQueue) dup |= q.seq == r.seq;
-    if (dup) continue;
-    bool control = r.sampleLoc == 4;  // control solution test
-    if (isnan(r.mgdl) || control) {
-      skipped++;
-      Reading marker = r;
-      marker.mgdl = NAN;  // advances the record position without uploading
-      gQueue.push_back(marker);
-      continue;
-    }
-    gQueue.push_back(r);
-    added++;
-  }
-  gSession.clear();
+  SessionInfo si = gSess;
   xSemaphoreGive(gLock);
-  logf("Sync done: %d new reading(s) queued, %d skipped", added, skipped);
+  int added = si.added;
+  if (si.maxOldSeq >= 0) {
+    xSemaphoreTake(gLock, portMAX_DELAY);
+    bool olderPending = false;
+    for (auto& q : gQueue) olderPending |= (int32_t)q.seq < si.maxOldSeq;
+    xSemaphoreGive(gLock);
+    if (!olderPending && si.maxOldSeq > lastUploadedSeq()) prefs.putInt("lastSeq", si.maxOldSeq);
+  }
+  if (si.old) logf("Skipped %d reading(s) older than %d h", si.old, si.backfill);
+  unsigned received = si.firstSeq != 0xFFFF ? si.lastSeen - si.firstSeq + 1 : 0;
+  logf("Sync done: received %u record(s)%s, %d new queued, %d skipped%s | heap %u free, %u max block", received,
+       received ? (String(" #") + si.firstSeq + "-#" + si.lastSeen).c_str() : "", si.added, si.skipped,
+       labs(si.corr) >= 120 ? (String(", recent times corrected by ") + String(-si.corr / 60) + " min").c_str() : "",
+       ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 
   if (gDeleteReq && client->isConnected()) {
     xSemaphoreTake(gLock, portMAX_DELAY);
@@ -589,44 +656,97 @@ static void syncSession(NimBLEClient* client) {
   }
 }
 
-static void bleTask(void*) {
-  NimBLEScan* scan = NimBLEDevice::getScan();
+static bool uploadDue();
+static int serviceUploadQueue();
+
+static NimBLEScan* scan = nullptr;
+static NimBLEClient* client = nullptr;
+
+static void bleUp() {
+  NimBLEDevice::init(DEVICE_NAME);
+  NimBLEDevice::setPower(9);
+  // Bonding + MITM, keyboard-only IO: the meter displays a PIN and we enter it.
+  NimBLEDevice::setSecurityAuth(true, true, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
+  scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&scanCB, false);
   scan->setActiveScan(true);
   scan->setInterval(100);
   scan->setWindow(60);
-
-  NimBLEClient* client = NimBLEDevice::createClient();
+  scan->setMaxResults(0);  // results are handled in the callback; don't keep a copy of every device nearby
+  client = NimBLEDevice::createClient();
   client->setClientCallbacks(&clientCB, false);
   client->setConnectTimeout(10 * 1000);
+}
 
+// The TLS handshake to Nightscout needs ~50 KB of heap (Arduino's mbedTLS uses fixed 16 KB in/out buffers),
+// which isn't available while the Bluetooth stack is up. So: shut BLE down, upload, bring it back.
+// Bonds live in NVS and survive this.
+static void uploadWithBleOff() {
+  setState("uploading to Nightscout");
+  scan->stop();
+  NimBLEDevice::deinit(true);
+  scan = nullptr;
+  client = nullptr;
+  delay(200);
+  int r;
+  do {
+    r = serviceUploadQueue();
+  } while (r > 0 && uploadDue());
+  if (r < 0) logf("Upload failed; will retry in 60 s (heap %u free, %u max block)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  bleUp();
+}
+
+static void bleTask(void*) {
+  bleUp();
   for (;;) {
     if (gDiscoverReq) { runDiscovery(scan); continue; }
+    if (uploadDue()) { uploadWithBleOff(); continue; }
 
     setState("scanning for meter");
     gFound = false;
     scan->start(0, false, true);
-    while (!gFound && !gDiscoverReq) delay(50);
+    while (!gFound && !gDiscoverReq && !uploadDue()) delay(50);
     if (!gFound) { scan->stop(); continue; }
     delay(100);
 
     setState("connecting");
+    gBleBusy = true;
     if (!client->connect(gFoundAddr)) {
+      gBleBusy = false;
       logf("Connect failed");
       delay(1000);
       continue;
     }
     gFreshPairing = false;
-    if (!client->secureConnection()) {
-      logf("Could not encrypt link");
-      if (!gFreshPairing && NimBLEDevice::isBonded(gFoundAddr)) {
-        logf("Meter seems to have forgotten us; clearing bond so it can be paired again");
+    static int encFailures = 0;
+    auto encrypted = [&] { return client->isConnected() && client->getConnInfo().isEncrypted(); };
+    // Wait for encryption the meter may already be doing (it often starts it itself with the stored key),
+    // and keep waiting as long as a PIN entry is in progress.
+    auto waitEncrypted = [&](uint32_t ms) {
+      uint32_t t0 = millis();
+      while (client->isConnected() && !encrypted() && (millis() - t0 < ms || (pinPending() && millis() - t0 < 40000)))
+        delay(50);
+      return encrypted();
+    };
+    bool secured = waitEncrypted(1000);
+    // secureConnection() can report failure just because encryption is already in progress, so re-check after.
+    if (!secured) secured = client->secureConnection() || waitEncrypted(3000);
+    if (!secured) {
+      encFailures++;
+      logf("Could not encrypt link (attempt %d)", encFailures);
+      // Only give up on the stored pairing after repeated real failures, never on a single glitch.
+      if (!gFreshPairing && encFailures >= 3 && NimBLEDevice::isBonded(gFoundAddr)) {
+        logf("Meter keeps refusing our stored pairing; clearing it so the meter can be paired again");
         NimBLEDevice::deleteBond(gFoundAddr);
+        encFailures = 0;
       }
       client->disconnect();
+      gBleBusy = false;
       delay(2000);
       continue;
     }
+    encFailures = 0;
     if (gFreshPairing) {
       logf("New pairing: resetting record position");
       prefs.remove("lastSeq");
@@ -634,6 +754,8 @@ static void bleTask(void*) {
     syncMeterClock(client);
     syncSession(client);
     if (client->isConnected()) client->disconnect();
+    client->deleteServices();  // free the discovered GATT tables until next time
+    gBleBusy = false;
     delay(3000);
   }
 }
@@ -685,35 +807,45 @@ static bool postJson(const Config& c, const char* path, const String& body) {
   return code >= 200 && code < 300;
 }
 
-static bool upload(const Config& c, const Reading& r) {
-  int mg = (int)lroundf(r.mgdl);
-  String when = isoUtc(r.ts);
+static String readingNotes(const Reading& r) {
   String notes;
   if (const char* m = mealText(r.meal)) notes = m;
+  if (r.corrSec) notes += String(notes.length() ? "; " : "") + "time corrected " + String(-r.corrSec / 60) + " min for meter clock error";
   if (r.status) notes += String(notes.length() ? "; " : "") + "meter status 0x" + String(r.status, HEX);
+  return notes;
+}
 
+// One HTTPS request per batch: the TLS handshake is the memory- and time-hungry part.
+static bool uploadBatch(const Config& c, const std::vector<Reading>& rs) {
   if (c.treat) {
     JsonDocument doc;
-    JsonObject t = doc.add<JsonObject>();
-    t["eventType"] = "BG Check";
-    t["glucose"] = mg;
-    t["glucoseType"] = "Finger";
-    t["units"] = "mg/dl";
-    t["created_at"] = when;
-    t["enteredBy"] = DEVICE_NAME;
-    if (notes.length()) t["notes"] = notes;
+    JsonArray arr = doc.to<JsonArray>();
+    for (auto& r : rs) {
+      JsonObject t = arr.add<JsonObject>();
+      t["eventType"] = "BG Check";
+      t["glucose"] = (int)lroundf(r.mgdl);
+      t["glucoseType"] = "Finger";
+      t["units"] = "mg/dl";
+      t["created_at"] = isoUtc(r.ts);
+      t["enteredBy"] = DEVICE_NAME;
+      String notes = readingNotes(r);
+      if (notes.length()) t["notes"] = notes;
+    }
     String body;
     serializeJson(doc, body);
     if (!postJson(c, "/api/v1/treatments", body)) return false;
   }
   if (c.mbg) {
     JsonDocument doc;
-    JsonObject e = doc.add<JsonObject>();
-    e["type"] = "mbg";
-    e["mbg"] = mg;
-    e["date"] = (int64_t)r.ts * 1000;
-    e["dateString"] = when;
-    e["device"] = DEVICE_NAME;
+    JsonArray arr = doc.to<JsonArray>();
+    for (auto& r : rs) {
+      JsonObject e = arr.add<JsonObject>();
+      e["type"] = "mbg";
+      e["mbg"] = (int)lroundf(r.mgdl);
+      e["date"] = (int64_t)r.ts * 1000;
+      e["dateString"] = isoUtc(r.ts);
+      e["device"] = DEVICE_NAME;
+    }
     String body;
     serializeJson(doc, body);
     if (!postJson(c, "/api/v1/entries", body)) return false;
@@ -721,50 +853,59 @@ static bool upload(const Config& c, const Reading& r) {
   return true;
 }
 
-static void serviceUploadQueue() {
-  static uint32_t retryAt = 0;
-  if (WiFi.status() != WL_CONNECTED || (int32_t)(millis() - retryAt) < 0) return;
-  Config c = cfgSnapshot();
-  if (c.nsUrl.isEmpty()) return;
+static uint32_t gUploadRetryAt = 0;
+
+// True when there is something to upload and we're able to (Wi-Fi, clock, settings, not backing off).
+static bool uploadDue() {
+  if (WiFi.status() != WL_CONNECTED || (int32_t)(millis() - gUploadRetryAt) < 0 || time(nullptr) < 1700000000) return false;
   xSemaphoreTake(gLock, portMAX_DELAY);
-  bool have = !gQueue.empty();
-  Reading r;
-  if (have) r = gQueue.front();
+  bool have = !gQueue.empty() && cfg.nsUrl.length();
   xSemaphoreGive(gLock);
-  if (!have) return;
-
-  // Need real time before deciding what is "old history"; NTP needs Wi-Fi, so wait for it.
-  time_t now = time(nullptr);
-  if (now < 1700000000) return;
-  if (!isnan(r.mgdl) && c.backfill > 0 && now - r.ts > (time_t)c.backfill * 3600) {
-    static uint32_t lastNote = 0;
-    if (millis() - lastNote > 5000) logf("Skipping old history (#%u from %s)", r.seq, isoUtc(r.ts).c_str());
-    lastNote = millis();
-    r.mgdl = NAN;  // just advance the record position
-  }
-
-  bool ok = isnan(r.mgdl) ? true : upload(c, r);
-  if (ok) {
-    if (!isnan(r.mgdl)) {
-      logf("Uploaded #%u: %d mg/dL @ %s", r.seq, (int)lroundf(r.mgdl), isoUtc(r.ts).c_str());
-      xSemaphoreTake(gLock, portMAX_DELAY);
-      gLastReading = String((int)lroundf(r.mgdl)) + " mg/dL (" + String(r.mgdl / 18.0182f, 1) + " mmol/L) @ " + isoUtc(r.ts);
-      xSemaphoreGive(gLock);
-    }
-    if ((int32_t)r.seq > lastUploadedSeq()) prefs.putInt("lastSeq", r.seq);
-    xSemaphoreTake(gLock, portMAX_DELAY);
-    gQueue.pop_front();
-    xSemaphoreGive(gLock);
-  } else {
-    retryAt = millis() + 30000;
-  }
+  return have;
 }
 
-static void uploadTask(void*) {
-  for (;;) {
-    serviceUploadQueue();
-    delay(100);
+// Upload one batch. Returns 1 if the queue advanced, 0 if there was nothing to do, -1 on failure.
+static int serviceUploadQueue() {
+  if (WiFi.status() != WL_CONNECTED) return -1;
+  Config c = cfgSnapshot();
+  if (c.nsUrl.isEmpty()) return 0;
+  time_t now = time(nullptr);
+  if (now < 1700000000) return 0;
+
+  std::vector<Reading> items;
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  for (size_t i = 0; i < gQueue.size() && items.size() < 20; i++) items.push_back(gQueue[i]);
+  xSemaphoreGive(gLock);
+  if (items.empty()) return 0;
+
+  std::vector<Reading> send;
+  int old = 0;
+  int32_t maxSeq = -1;
+  for (auto& r : items) {
+    if ((int32_t)r.seq > maxSeq) maxSeq = r.seq;
+    if (isnan(r.mgdl)) continue;
+    if (c.backfill > 0 && now - r.ts > (time_t)c.backfill * 3600) { old++; continue; }
+    send.push_back(r);
   }
+  if (!send.empty() && !uploadBatch(c, send)) {
+    gUploadRetryAt = millis() + 60000;
+    return -1;
+  }
+  if (old) logf("Skipped %d reading(s) older than %d h", old, c.backfill);
+  if (!send.empty()) {
+    const Reading& newest = send.back();
+    logf("Uploaded %u reading(s) to Nightscout (#%u-#%u), latest %d mg/dL @ %s", (unsigned)send.size(), send.front().seq,
+         newest.seq, (int)lroundf(newest.mgdl), isoUtc(newest.ts).c_str());
+    xSemaphoreTake(gLock, portMAX_DELAY);
+    gLastReading = String((int)lroundf(newest.mgdl)) + " mg/dL (" + String(newest.mgdl / 18.0182f, 1) + " mmol/L) @ " + isoUtc(newest.ts);
+    xSemaphoreGive(gLock);
+  }
+  if (maxSeq > lastUploadedSeq()) prefs.putInt("lastSeq", maxSeq);
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  for (size_t i = 0; i < items.size() && !gQueue.empty(); i++) gQueue.pop_front();
+  if (gQueue.empty()) std::deque<Reading>().swap(gQueue);
+  xSemaphoreGive(gLock);
+  return 1;
 }
 
 // ---------- Wi-Fi ----------
@@ -962,8 +1103,41 @@ static void handleNsTest() {
   int code = http.GET();
   String body = code > 0 ? http.getString() : http.errorToString(code);
   http.end();
-  doc["result"] = String("Auth method: ") + (looksLikeToken(secret) ? "access token" : "API_SECRET") +
-                  "\nHTTP " + String(code) + "\n" + body.substring(0, 600);
+  String result = String("Auth method: ") + (looksLikeToken(secret) ? "access token" : "API_SECRET") +
+                  "\nverifyauth: HTTP " + String(code) + "\n" + body.substring(0, 400);
+
+  // For tokens, ask Nightscout which permissions the token actually carries.
+  if (looksLikeToken(secret)) {
+    String base = url;
+    while (base.endsWith("/")) base.remove(base.length() - 1);
+    String purl = base + "/api/v2/authorization/request/" + secret;
+    HTTPClient h2;
+    WiFiClientSecure tls2;
+    WiFiClient plain2;
+    bool ok = purl.startsWith("https://") ? (tls2.setInsecure(), h2.begin(tls2, purl)) : h2.begin(plain2, purl);
+    if (ok) {
+      h2.setTimeout(15000);
+      int c2 = h2.GET();
+      if (c2 == 200) {
+        JsonDocument filter;
+        filter["sub"] = true;
+        filter["permissionGroups"] = true;
+        JsonDocument pj;
+        if (!deserializeJson(pj, h2.getString(), DeserializationOption::Filter(filter))) {
+          String perms;
+          serializeJson(pj["permissionGroups"], perms);
+          bool canCreate = perms.indexOf("api:treatments:create") >= 0 || perms.indexOf("\"*\"") >= 0 ||
+                           perms.indexOf("api:treatments:*") >= 0 || perms.indexOf("api:*:create") >= 0;
+          result += "\n\nToken subject: " + pj["sub"].as<String>() + "\nPermissions: " + perms +
+                    (canCreate ? "\n✓ Can create treatments" : "\n✗ Missing api:treatments:create: give the subject the 'careportal' role");
+        }
+      } else {
+        result += "\n\nPermission lookup: HTTP " + String(c2);
+      }
+      h2.end();
+    }
+  }
+  doc["result"] = result;
   sendJson(doc);
 }
 
@@ -1097,6 +1271,7 @@ static void serialTick() {
 // ---------- Setup / loop ----------
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);  // never block when no computer is reading the USB port (it stalls Bluetooth)
   gLock = xSemaphoreCreateMutex();
   gSerialLock = xSemaphoreCreateMutex();
   pinMode(STATUS_LED_PIN, OUTPUT);
@@ -1106,7 +1281,12 @@ void setup() {
   loadConfig();
   applyConfig();
   prefs.begin("contour", false);
-  logf("%s %s starting, last record #%d", FW_NAME, FW_VERSION, lastUploadedSeq());
+  static const char* const RESET_NAMES[] = {"unknown", "power-on", "external pin", "software restart", "crash (panic)",
+                                             "interrupt watchdog", "task watchdog", "other watchdog", "deep sleep",
+                                             "brownout", "SDIO", "USB", "JTAG", "eFuse", "power glitch", "CPU lockup"};
+  esp_reset_reason_t rr = esp_reset_reason();
+  logf("%s %s starting (reset: %s), last record #%d", FW_NAME, FW_VERSION,
+       (unsigned)rr < sizeof(RESET_NAMES) / sizeof(RESET_NAMES[0]) ? RESET_NAMES[rr] : "?", lastUploadedSeq());
 
   improv::Hooks hooks;
   hooks.connect = improvConnect;
@@ -1129,14 +1309,7 @@ void setup() {
   configTzTime(cfg.tz.c_str(), "pool.ntp.org", "time.google.com");
   setupWeb();
 
-  NimBLEDevice::init(DEVICE_NAME);
-  NimBLEDevice::setPower(9);
-  // Bonding + MITM, keyboard-only IO: the meter displays a PIN and we enter it.
-  NimBLEDevice::setSecurityAuth(true, true, true);
-  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
-
-  xTaskCreate(bleTask, "ble", 8192, nullptr, 2, nullptr);
-  xTaskCreate(uploadTask, "upload", 12288, nullptr, 1, nullptr);
+  xTaskCreate(bleTask, "ble", 12288, nullptr, 2, nullptr);  // also runs uploads (TLS needs the stack)
 }
 
 void loop() {

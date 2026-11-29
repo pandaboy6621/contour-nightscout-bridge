@@ -39,15 +39,15 @@ If you leave the meter on **automatic**, the bridge pairs with the first device 
 
 Use an access token instead of your `API_SECRET`. `API_SECRET` gives full admin access.
 
-1. In Nightscout, open **Admin Tools**.
-2. **Add new Subject**, for example name `contourbridge`, with role **`careportal`**.
-   - `careportal` grants `api:treatments:create`, which is all the default "BG Check treatment" upload needs.
-3. **Only if you turn on "Upload as mbg entry"**, the token also needs `api:entries:create`:
-   - **Add new Role**, for example `entries-upload`, with permission `api:entries:create`.
-   - Give the subject both roles: `careportal, entries-upload`.
-4. Copy the token Nightscout shows (it looks like `contourbridge-1a2b3c4d5e6f7a8b`) into the bridge's settings.
+Nightscout's v1 API checks **read** permission on every request to a collection, uploads included, before it checks **create**. So the built-in `careportal` role (create only) is **not enough**: uploads come back `401 Invalid/Missing`.
 
-The bridge sends tokens as `?token=…`. Anything else you enter is treated as `API_SECRET` and sent SHA-1 hashed in the `api-secret` header. With a `careportal`-only token, **Test connection** may show `canRead`/`canWrite: false`. That's expected, because the token can create treatments but not read or delete anything.
+1. In Nightscout **Admin Tools**, **Add new Role**, for example `bg-uploader`, with permissions:
+   - `api:treatments:read`, `api:treatments:create`: needed for the default "BG Check" upload
+   - `api:entries:read`, `api:entries:create`: only if you turn on "Upload as mbg entry"
+2. **Add new Subject**, for example `contourbridge`, with role `bg-uploader`. Or edit an existing subject's roles; the token stays the same.
+3. Copy the token Nightscout shows (it looks like `contourbridge-1a2b3c4d5e6f7a8b`) into the bridge's settings.
+
+The bridge sends tokens as `?token=…`. Anything else you enter is treated as `API_SECRET` and sent SHA-1 hashed in the `api-secret` header. **Test connection** may show `canRead`/`canWrite: false` even with the right role. Those flags check for read and write access to *everything*, so they're expected to be false for a narrow token.
 
 ## How it works
 
