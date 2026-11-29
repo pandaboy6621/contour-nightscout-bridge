@@ -28,7 +28,7 @@
 #include "web_page.h"
 
 #define FW_NAME "Contour Bridge"
-#define FW_VERSION "1.3.2"
+#define FW_VERSION "1.4.0"
 #define DEVICE_NAME "contour-bridge"         // hostname + mDNS name
 #define AP_SSID "contour-bridge-setup"       // open setup hotspot
 #define STATUS_LED_PIN 8                     // SuperMini onboard LED (active low)
@@ -59,6 +59,15 @@ struct Config {
   bool treat = true, mbg = false;
   int backfill = 48;
   String meterAddr, meterName;  // empty = auto (first Contour found)
+  String alertUrl;              // webhook for clock-drift alerts (e.g. n8n); empty = off
+  int alertMin = 10;            // alert when the meter clock is off by at least this many minutes
+};
+
+// An alert waiting to go out (sent in the Bluetooth-off window, like uploads).
+struct PendingAlert {
+  bool pending = false;
+  String event, message;
+  int offsetMin = 0;
 };
 
 struct FoundDevice {
@@ -109,7 +118,9 @@ static String gPinResult;
 static volatile int gMeterCount = -1;
 static volatile bool gCountDone = false;
 static volatile bool gDeleteReq = false;
-static volatile int32_t gMeterClockOffset = 0;  // meter clock minus real time, seconds (this connection)
+static volatile int32_t gMeterClockOffset = 0;
+static PendingAlert gAlert;
+static String gClockStatus = "not checked yet";  // meter clock minus real time, seconds (this connection)
 static bool gApActive = false;
 static uint32_t gStaBeganAt = 0, gConnectedSince = 0, gLastStaRetry = 0;
 static String gSecretHash;
@@ -229,6 +240,8 @@ static void loadConfig() {
   cfg.backfill = cfgStore.getInt("backfill", 48);
   cfg.meterAddr = cfgStore.getString("meterAddr", "");
   cfg.meterName = cfgStore.getString("meterName", "");
+  cfg.alertUrl = cfgStore.getString("alertUrl", "");
+  cfg.alertMin = cfgStore.getInt("alertMin", 10);
   cfgStore.end();
 }
 
@@ -244,6 +257,8 @@ static void saveConfig() {
   cfgStore.putInt("backfill", cfg.backfill);
   cfgStore.putString("meterAddr", cfg.meterAddr);
   cfgStore.putString("meterName", cfg.meterName);
+  cfgStore.putString("alertUrl", cfg.alertUrl);
+  cfgStore.putInt("alertMin", cfg.alertMin);
   cfgStore.end();
 }
 
@@ -470,6 +485,96 @@ static void runDiscovery(NimBLEScan* scan) {
   logf("Discovery scan finished");
 }
 
+// ---------- Alerts ----------
+static void queueAlert(const char* event, const String& message, int offsetMin) {
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  gAlert.pending = true;
+  gAlert.event = event;
+  gAlert.message = message;
+  gAlert.offsetMin = offsetMin;
+  xSemaphoreGive(gLock);
+  logf("Alert queued (%s)", event);
+}
+
+static bool alertPending() {
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  bool p = gAlert.pending && cfg.alertUrl.length();
+  xSemaphoreGive(gLock);
+  return p;
+}
+
+// Decide whether a clock reading deserves an alert. Re-alerts only if the drift changes by 5+ min,
+// and sends one "back in sync" message once it's fixed.
+static void checkClockAlert(long diffSec, time_t meterTime, time_t now) {
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  bool enabled = cfg.alertUrl.length() && cfg.alertMin > 0;
+  int thr = cfg.alertMin;
+  xSemaphoreGive(gLock);
+  if (!enabled) return;
+  bool on = prefs.getBool("alertOn", false);
+  int last = prefs.getInt("alertLastMin", 0);
+  int mins = (int)lroundf(diffSec / 60.0f);
+  if (labs(diffSec) >= (long)thr * 60) {
+    if (on && abs(mins - last) < 5) return;
+    struct tm m, r;
+    localtime_r(&meterTime, &m);
+    localtime_r(&now, &r);
+    char buf[260];
+    bool dst = abs(abs(mins) - 60) <= 10;
+    snprintf(buf, sizeof buf,
+             "The meter's clock is %d min %s (meter says %02d:%02d, actual time %02d:%02d)%s. "
+             "Set it in the meter's settings. Until then the bridge shifts reading times to compensate.",
+             abs(mins), mins > 0 ? "fast" : "slow", m.tm_hour, m.tm_min, r.tm_hour, r.tm_min,
+             dst ? ", probably a missed daylight-saving change" : "");
+    queueAlert("meter_clock_drift", buf, mins);
+  } else if (on && labs(diffSec) < 120) {
+    queueAlert("meter_clock_ok", String("The meter's clock is back in sync (") + (diffSec >= 0 ? "+" : "") + diffSec + " s).", mins);
+  }
+}
+
+// POST the pending alert. Runs with Bluetooth off (TLS needs the memory).
+static bool sendPendingAlert() {
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  PendingAlert a = gAlert;
+  String url = cfg.alertUrl;
+  xSemaphoreGive(gLock);
+  if (!a.pending || url.isEmpty()) return true;
+  JsonDocument doc;
+  doc["source"] = "contour-bridge";
+  doc["event"] = a.event;
+  doc["message"] = a.message;
+  doc["offset_minutes"] = a.offsetMin;
+  doc["device"] = DEVICE_NAME;
+  String body;
+  serializeJson(doc, body);
+  HTTPClient http;
+  WiFiClientSecure tls;
+  WiFiClient plain;
+  bool ok = url.startsWith("https://") ? (tls.setInsecure(), http.begin(tls, url)) : http.begin(plain, url);
+  int code = -1;
+  if (ok) {
+    http.addHeader("Content-Type", "application/json");
+    http.setTimeout(15000);
+    code = http.POST(body);
+    http.end();
+  }
+  if (code < 200 || code >= 300) {
+    logf("Alert send failed (HTTP %d)", code);
+    return false;
+  }
+  if (a.event == "meter_clock_drift") {
+    prefs.putBool("alertOn", true);
+    prefs.putInt("alertLastMin", a.offsetMin);
+  } else if (a.event == "meter_clock_ok") {
+    prefs.putBool("alertOn", false);
+  }
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  if (gAlert.event == a.event && gAlert.message == a.message) gAlert.pending = false;
+  xSemaphoreGive(gLock);
+  logf("Alert sent (%s)", a.event.c_str());
+  return true;
+}
+
 // ---------- Meter clock (Current Time Service 0x1805 / 0x2A2B) ----------
 static void syncMeterClock(NimBLEClient* client) {
   gMeterClockOffset = 0;
@@ -495,6 +600,17 @@ static void syncMeterClock(NimBLEClient* client) {
       xSemaphoreGive(gLock);
       long diff = (long)(meter - now);
       gMeterClockOffset = diff;
+      {
+        struct tm lt;
+        localtime_r(&now, &lt);
+        char b[64];
+        if (labs(diff) < 60) snprintf(b, sizeof b, "OK (%+ld s), checked %02d:%02d", diff, lt.tm_hour, lt.tm_min);
+        else snprintf(b, sizeof b, "%ld min %s, checked %02d:%02d", labs(diff) / 60, diff > 0 ? "fast" : "slow", lt.tm_hour, lt.tm_min);
+        xSemaphoreTake(gLock, portMAX_DELAY);
+        gClockStatus = b;
+        xSemaphoreGive(gLock);
+      }
+      checkClockAlert(diff, meter, now);
       if (labs(diff) < 60) { logf("Meter clock OK (%+ld s)", diff); return; }
       logf("Meter clock is off by %+ld min, trying to correct it", diff / 60);
     }
@@ -656,7 +772,9 @@ static void syncSession(NimBLEClient* client) {
   }
 }
 
+static uint32_t gUploadRetryAt = 0;  // back-off after a failed upload/alert
 static bool uploadDue();
+static bool queueHasWork();
 static int serviceUploadQueue();
 
 static NimBLEScan* scan = nullptr;
@@ -689,11 +807,18 @@ static void uploadWithBleOff() {
   scan = nullptr;
   client = nullptr;
   delay(200);
-  int r;
-  do {
-    r = serviceUploadQueue();
-  } while (r > 0 && uploadDue());
-  if (r < 0) logf("Upload failed; will retry in 60 s (heap %u free, %u max block)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  bool failed = alertPending() && !sendPendingAlert();
+  int r = 0;
+  if (!failed) {
+    do {
+      r = serviceUploadQueue();
+    } while (r > 0 && queueHasWork());
+    failed = r < 0;
+  }
+  if (failed) {
+    gUploadRetryAt = millis() + 60000;
+    logf("Send failed; will retry in 60 s (heap %u free, %u max block)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  }
   bleUp();
 }
 
@@ -853,15 +978,18 @@ static bool uploadBatch(const Config& c, const std::vector<Reading>& rs) {
   return true;
 }
 
-static uint32_t gUploadRetryAt = 0;
 
 // True when there is something to upload and we're able to (Wi-Fi, clock, settings, not backing off).
-static bool uploadDue() {
-  if (WiFi.status() != WL_CONNECTED || (int32_t)(millis() - gUploadRetryAt) < 0 || time(nullptr) < 1700000000) return false;
+static bool queueHasWork() {
   xSemaphoreTake(gLock, portMAX_DELAY);
   bool have = !gQueue.empty() && cfg.nsUrl.length();
   xSemaphoreGive(gLock);
   return have;
+}
+
+static bool uploadDue() {
+  if (WiFi.status() != WL_CONNECTED || (int32_t)(millis() - gUploadRetryAt) < 0 || time(nullptr) < 1700000000) return false;
+  return queueHasWork() || alertPending();
 }
 
 // Upload one batch. Returns 1 if the queue advanced, 0 if there was nothing to do, -1 on failure.
@@ -1006,6 +1134,10 @@ static void handleStatus() {
   doc["configured"] = cfg.ssid.length() && cfg.nsUrl.length();
   doc["version"] = FW_VERSION;
   doc["paired"] = NimBLEDevice::getNumBonds() > 0;
+  xSemaphoreTake(gLock, portMAX_DELAY);
+  doc["meterClock"] = gClockStatus;
+  doc["alertPending"] = gAlert.pending;
+  xSemaphoreGive(gLock);
   doc["meterCount"] = gMeterCount;
   doc["deletePending"] = gDeleteReq;
   doc["pinMsg"] = gPinResult;
@@ -1036,6 +1168,8 @@ static void handleGetConfig() {
   doc["treat"] = cfg.treat;
   doc["mbg"] = cfg.mbg;
   doc["backfill"] = cfg.backfill;
+  doc["alert_url"] = cfg.alertUrl;
+  doc["alert_min"] = cfg.alertMin;
   sendJson(doc);
 }
 
@@ -1063,6 +1197,9 @@ static void handlePostConfig() {
   cfg.treat = web.hasArg("treat");
   cfg.mbg = web.hasArg("mbg");
   cfg.backfill = constrain(web.arg("backfill").toInt(), 0, 8760);
+  cfg.alertUrl = web.arg("alert_url");
+  cfg.alertUrl.trim();
+  if (web.hasArg("alert_min")) cfg.alertMin = constrain(web.arg("alert_min").toInt(), 1, 600);
   xSemaphoreGive(gLock);
   saveConfig();
   applyConfig();
@@ -1213,6 +1350,18 @@ static void setupWeb() {
     JsonDocument doc;
     doc["ok"] = submitPin(web.arg("pin"));
     doc["msg"] = gPinResult;
+    sendJson(doc);
+  });
+  web.on("/api/alerttest", HTTP_POST, [] {
+    JsonDocument doc;
+    if (cfg.alertUrl.isEmpty()) {
+      doc["ok"] = false;
+      doc["msg"] = "Save an alert webhook URL first";
+    } else {
+      queueAlert("test", "Test alert from the bridge's web page. Clock-drift alerts will arrive here.", 0);
+      doc["ok"] = true;
+      doc["msg"] = "Queued. It goes out within a few seconds (watch the log)";
+    }
     sendJson(doc);
   });
   web.on("/api/meterdelete", HTTP_POST, [] {

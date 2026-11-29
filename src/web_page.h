@@ -53,6 +53,11 @@ small,.m{opacity:.7;font-size:.85rem}
 <label><input type=checkbox name=treat value=1>Upload as "BG Check" treatment</label>
 <label><input type=checkbox name=mbg value=1>Upload as "mbg" entry</label>
 <label>On first sync, ignore readings older than (hours)</label><input name=backfill type=number min=0 max=8760>
+<h3>Alerts</h3>
+<p class=m>Get a message (for example through n8n → Discord) when the meter's clock drifts. Leave the URL blank to turn alerts off.</p>
+<label>Alert webhook URL</label><input name=alert_url placeholder="https://n8n.example.com/webhook/..." autocomplete=off>
+<label>Alert when the meter clock is off by at least (minutes)</label><input name=alert_min type=number min=1 max=600>
+<p><button type=button onclick=alertTest()>Send test alert</button> <small id=atr></small></p>
 <h3>Meter clock timezone</h3>
 <label>Timezone</label><select id=tzs></select>
 <label>POSIX TZ string</label><input name=tz id=tz autocomplete=off>
@@ -84,7 +89,7 @@ async function poll(){try{const s=await j('/api/status');
  const wasHidden=$('pinbox').hidden;$('pinbox').hidden=!s.pin;if(s.pin&&wasHidden){$('pinmsg').textContent='';$('pin').focus()}
  const w=s.wifi;
  const rows=[['State',s.state],['Wi-Fi',w.connected?`${w.ssid} · ${w.ip} · ${w.rssi} dBm`:(w.ssid?`connecting to ${w.ssid}…`:'not set up')],
-  ['Setup hotspot',w.ap?`on (${w.apSsid}, ${w.apIp})`:'off'],['Nightscout',s.ns||'not set up'],['Meter',s.meter],['Pairing',s.paired?'✓ paired':'not paired — use the Meter tab'],
+  ['Setup hotspot',w.ap?`on (${w.apSsid}, ${w.apIp})`:'off'],['Nightscout',s.ns||'not set up'],['Meter',s.meter],['Meter clock',s.meterClock+(s.alertPending?' · alert queued':'')],['Pairing',s.paired?'✓ paired':'not paired — use the Meter tab'],
   ['Last upload',s.lastReading],['Last sync',s.lastSync],['Upload queue',s.queue+(s.queueNext?` (next ${s.queueNext})`:'')],['Free memory',`${s.heap} B (largest block ${s.heapMaxBlock} B)`],['Last record #',s.lastSeq],['Firmware',s.version]];
  $('stt').innerHTML=rows.map(r=>`<tr><td>${r[0]}</td><td>${esc(r[1])}</td></tr>`).join('');
  $('log').textContent=s.log.join('\n');$('mcount').textContent=s.meterCount>=0?s.meterCount+' (of ~800)':'unknown until next sync';
@@ -114,7 +119,7 @@ async function mdel(){const p=$('delb').dataset.pending=='1';
  await post('/api/meterdelete',p?{cancel:1}:{});poll()}
 async function forget(){if(confirm('Forget the paired meter? You will need to pair it again.'))await post('/api/forget',{})}
 async function loadCfg(){const c=await j('/api/config');const f=$('cfgf');
- f.ssid.value=c.ssid;f.ns_url.value=c.ns_url;f.treat.checked=c.treat;f.mbg.checked=c.mbg;f.backfill.value=c.backfill;
+ f.ssid.value=c.ssid;f.ns_url.value=c.ns_url;f.treat.checked=c.treat;f.mbg.checked=c.mbg;f.backfill.value=c.backfill;f.alert_url.value=c.alert_url||'';f.alert_min.value=c.alert_min||10;
  $('ph').textContent=c.hasPass?'(leave blank to keep the saved one)':'';$('sh').textContent=c.hasSecret?'(leave blank to keep the saved one)':'';
  let tz=c.tz;if(!tz){const z=Intl.DateTimeFormat().resolvedOptions().timeZone;const m=TZ.find(t=>t[2]==z);if(m)tz=m[1]}
  $('tz').value=tz||'';$('tz').oninput()}
@@ -123,6 +128,7 @@ async function wscan(){$('wsr').textContent='scanning…';const r=await j('/api/
  sel.hidden=false;sel.onchange=()=>{if(sel.value)$('ssid').value=sel.value};$('wsr').textContent=''}
 async function nstest(){const f=$('cfgf');$('nsr').hidden=false;$('nsr').textContent='testing…';
  const r=await post('/api/nstest',{ns_url:f.ns_url.value,ns_secret:f.ns_secret.value});$('nsr').textContent=r.result}
+async function alertTest(){$('atr').textContent='…';const r=await post('/api/alerttest',{});$('atr').textContent=r.msg}
 async function saveCfg(e){e.preventDefault();const f=$('cfgf');const d=new URLSearchParams(new FormData(f));
  $('sv').textContent='saving…';const r=await j('/api/config',{method:'POST',body:d});
  $('sv').textContent=r.restart?'Saved. Restarting to join Wi-Fi: reconnect your phone to that network and open http://'+r.host+'.local':'Saved.';

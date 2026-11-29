@@ -26,6 +26,7 @@
 - ⚡ **Flashes from your browser.** One click installs it and sets up your Wi-Fi. No tools to install.
 - 📱 **Set up from your phone.** A built-in web page handles settings, meter pairing, status and logs.
 - 🕒 **Checks the meter's clock.** It compares the meter's clock with internet time on every sync and corrects reading times if the meter is off, including a missed daylight-saving change.
+- 🔔 **Tells you when the clock drifts.** It can send an alert to a webhook (for example n8n → Discord), and another when the clock is back in sync.
 - 🍽️ **Keeps meal markers.** Before meal, after meal, fasting and bedtime tags go into the Nightscout notes.
 - 🧪 **Skips control-solution tests.** They never reach Nightscout.
 
@@ -129,6 +130,22 @@ Open **http://contour-bridge.local**. On some Android phones `.local` names don'
 2. **Meter tab:** put the meter in Bluetooth pairing mode, tap **Scan for meters** and pick yours.
 3. **Enter the PIN** shown on the meter in the box that appears at the top of the page, **within about 30 seconds**. It says *Paired successfully* when it works.
 4. **Take a reading.** 🎉 It should show up in Nightscout within a few seconds.
+
+### 🔔 Optional: clock-drift alerts
+
+The Contour Next One's clock can't be set over Bluetooth, and it doesn't change for daylight saving. So the bridge can tell you when the meter's clock is off.
+
+1. Make a webhook that forwards a message somewhere you'll see it. In **n8n**, that's **Webhook** (POST) → **Discord** (or Telegram, email, …).
+2. In the bridge's **Settings → Alerts**, paste the webhook URL and choose a threshold (default **10 minutes**). Tap **Send test alert**.
+
+The bridge POSTs JSON like this:
+
+```json
+{ "source": "contour-bridge", "event": "meter_clock_drift", "offset_minutes": 66,
+  "message": "The meter's clock is 66 min fast (meter says 12:31, actual time 11:25), probably a missed daylight-saving change. ..." }
+```
+
+`event` is `meter_clock_drift`, `meter_clock_ok` once it's fixed, or `test`. It only alerts again if the drift changes by 5 minutes or more, so a meter that stays an hour off won't message you on every reading.
 
 <a id="token"></a>
 
